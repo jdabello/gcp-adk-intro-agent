@@ -4,6 +4,10 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from google.genai import _interactions as genai_interactions
+from google.genai._gaos.types.decisions.createdecisionresponse import (
+    CreateDecisionResponse,
+)
 
 import janitor.schemas as schemas
 import janitor.tools as tools
@@ -131,12 +135,18 @@ def _vm(name, cpu=0.0, rx=0.0, tx=0.0, status="RUNNING"):
 
 
 def _decisions_response(idle_probs):
-    """Fake a Decisions API reply: one noul + one score answer per VM index."""
+    """Fake an SDK Decisions reply: one noul + one score answer per VM index."""
     answers = {}
     for i, p in enumerate(idle_probs):
         answers[f"idle_{i}"] = {"type": "noul", "noul": p, "confidence": 0.9}
-        answers[f"risk_{i}"] = {"type": "score", "score": 0.5}
-    return httpx.Response(200, json={"answers": answers})
+        answers[f"risk_{i}"] = {
+            "type": "score",
+            "score": 0.5,
+            "legend": {"0": "Low", "1": "Medium", "2": "High"},
+            "probabilities": {"0": 0.5, "1": 0.5, "2": 0.0},
+            "confidence": 0.5,
+        }
+    return CreateDecisionResponse.model_validate({"answers": answers})
 
 
 @pytest.fixture
@@ -145,9 +155,16 @@ def api_key(monkeypatch):
     monkeypatch.setattr(tools.settings, "IDLE_PROBABILITY_THRESHOLD", 0.7)
 
 
-@patch("janitor.tools.httpx.post")
-def test_decide_idle_vms_keeps_only_vms_above_threshold(mock_post, api_key):
-    mock_post.return_value = _decisions_response([0.97, 0.04])
+@pytest.fixture
+def mock_create(api_key):
+    """Patch the cached SDK client so no request leaves the test."""
+    client = MagicMock()
+    with patch("janitor.tools._decisions_client", return_value=client):
+        yield client.decisions.create
+
+
+def test_decide_idle_vms_keeps_only_vms_above_threshold(mock_create):
+    mock_create.return_value = _decisions_response([0.97, 0.04])
 
     result = tools.decide_idle_vms([_vm("idle-vm"), _vm("busy-vm", cpu=0.6, rx=1e6, tx=1e6)])
 
@@ -158,42 +175,43 @@ def test_decide_idle_vms_keeps_only_vms_above_threshold(mock_post, api_key):
     schemas.VMStatsList(vm_stats=result)
 
 
-@patch("janitor.tools.httpx.post")
-def test_decide_idle_vms_sends_batched_request(mock_post, api_key, monkeypatch):
+def test_decide_idle_vms_sends_batched_request(mock_create, monkeypatch):
     monkeypatch.setattr(tools.settings, "METRICS_LOOKBACK_SECONDS", 604800)
-    mock_post.return_value = _decisions_response([0.9, 0.9])
+    mock_create.return_value = _decisions_response([0.9, 0.9])
 
     tools.decide_idle_vms([_vm("vm-a"), _vm("vm-b")])
 
-    mock_post.assert_called_once()
-    kwargs = mock_post.call_args.kwargs
-    assert kwargs["headers"] == {"x-goog-api-key": "test-key"}
-    body = kwargs["json"]
-    assert body["model"] == "gemini-decision-1"
-    assert set(body["questions"]) == {"idle_0", "risk_0", "idle_1", "risk_1"}
-    assert body["questions"]["idle_0"]["type"] == "noul"
-    assert body["questions"]["risk_1"]["criteria"] == ["Low", "Medium", "High"]
-    assert "604800 seconds" in body["input"]
-    assert "name=vm-b" in body["input"]
+    mock_create.assert_called_once()
+    kwargs = mock_create.call_args.kwargs
+    assert kwargs["model"] == "gemini-decision-1"
+    assert kwargs["api_version"] == "v1beta"
+    assert set(kwargs["questions"]) == {"idle_0", "risk_0", "idle_1", "risk_1"}
+    assert kwargs["questions"]["idle_0"]["type"] == "noul"
+    assert kwargs["questions"]["risk_1"]["criteria"] == ["Low", "Medium", "High"]
+    assert "604800 seconds" in kwargs["input"]
+    assert "name=vm-b" in kwargs["input"]
 
 
-@patch("janitor.tools.httpx.post")
-def test_decide_idle_vms_splits_large_inventories(mock_post, api_key):
-    mock_post.side_effect = lambda url, headers, json, timeout: _decisions_response(
-        [0.9] * (len(json["questions"]) // 2)
+def test_decide_idle_vms_splits_large_inventories(mock_create):
+    mock_create.side_effect = lambda **kw: _decisions_response(
+        [0.9] * (len(kw["questions"]) // 2)
     )
 
     result = tools.decide_idle_vms([_vm(f"vm-{i}") for i in range(501)])
 
-    assert mock_post.call_count == 2  # 500 VMs (1,000 questions) max per request
+    assert mock_create.call_count == 2  # 500 VMs (1,000 questions) max per request
     assert len(result) == 501
     assert result[-1]["name"] == "vm-500"
 
 
-@patch("janitor.tools.httpx.post")
-def test_decide_idle_vms_raises_on_api_error(mock_post, api_key):
-    mock_post.return_value = httpx.Response(403, text="API key not valid")
-    with pytest.raises(RuntimeError, match="HTTP 403"):
+def test_decide_idle_vms_raises_on_api_error(mock_create):
+    request = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/decisions")
+    mock_create.side_effect = genai_interactions.PermissionDeniedError(
+        "Error code: 403 - API key not valid",
+        response=httpx.Response(403, request=request),
+        body=None,
+    )
+    with pytest.raises(RuntimeError, match="Gemini Decisions API error: .*403"):
         tools.decide_idle_vms([_vm("vm-a")])
 
 
@@ -201,3 +219,17 @@ def test_decide_idle_vms_requires_api_key(monkeypatch):
     monkeypatch.setattr(tools.settings, "GEMINI_API_KEY", None)
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
         tools.decide_idle_vms([_vm("vm-a")])
+
+
+def test_decisions_client_uses_ai_studio_even_with_vertex_env(monkeypatch, api_key):
+    # The agents run on Vertex, but Decisions is AI Studio only.
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "p")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    tools._decisions_client.cache_clear()
+    try:
+        api_client = tools._decisions_client()._api_client
+        assert api_client.vertexai is False
+        assert "generativelanguage.googleapis.com" in api_client._http_options.base_url
+    finally:
+        tools._decisions_client.cache_clear()
