@@ -16,16 +16,15 @@ Copy [`janitor/.env.example`](janitor/.env.example) to `janitor/.env` and fill i
 cp janitor/.env.example janitor/.env
 ```
 
-Then edit `janitor/.env` and set `GOOGLE_CLOUD_PROJECT` (and adjust `GOOGLE_CLOUD_LOCATION` if needed).
+Then edit `janitor/.env` and set `GOOGLE_CLOUD_PROJECT`. Keep `GOOGLE_CLOUD_LOCATION=global`: the agents run on `gemini-3.8-flash`, which Vertex AI serves from `global`, not `us-central1`. Vertex retired the previous default, `gemini-2.5-flash`, on 2026-10-20. To use a different model, set `GEMINI_MODEL`, for example `gemini-3.5-flash-lite`.
 
 Alternatively, generate `janitor/.env` in one shot using your active `gcloud` config:
 
 ```bash
-REGION=us-central1
 cat > janitor/.env <<EOF
 GOOGLE_GENAI_USE_VERTEXAI=TRUE
 GOOGLE_CLOUD_PROJECT=$(gcloud config get-value project)
-GOOGLE_CLOUD_LOCATION=$REGION
+GOOGLE_CLOUD_LOCATION=global
 EOF
 ```
 
@@ -39,7 +38,7 @@ The Decisions API is only available through AI Studio for now, not Vertex AI. Cr
 GEMINI_API_KEY=<YOUR_AI_STUDIO_KEY>
 ```
 
-Only this one call uses the key. VM names and metrics are sent to AI Studio, and every other model call stays on Vertex. The tool calls the REST endpoint through `httpx`, because the `google-genai` 3.2+ SDK that exposes `client.decisions` conflicts with every current `google-adk` release.
+Only this one call uses the key. VM names and metrics are sent to AI Studio, and every other model call stays on Vertex. The tool uses `client.decisions.create()` from `google-genai` 3.x, with its own client pinned to AI Studio, so it ignores `GOOGLE_GENAI_USE_VERTEXAI`.
 
 ### Authentication (only if running outside Cloud Shell)
 
@@ -62,6 +61,24 @@ adk web
 
 Then open <http://127.0.0.1:8000> and pick the `janitor` app.
 
+### Scheduled run (deferred tier, 50% off)
+
+For a nightly or weekly cleanup, run the whole pipeline once without the web UI, for example from cron or Cloud Scheduler:
+
+```bash
+python -m janitor.run_scheduled                     # standard tier
+JANITOR_DEFERRED=1 python -m janitor.run_scheduled  # deferred tier
+```
+
+With `JANITOR_DEFERRED=1`, the scanner, monitor and labeler agents use Gemini's [deferred service tier](https://adk.dev/agents/models/google-gemini/deferred-schedule/), which costs 50% less. It went GA for ADK agents on 2026-11-16. The trade-offs:
+
+- Every model turn is queued, so a run can take hours. Google targets completion within 24 hours.
+- No streaming, so it doesn't apply to `adk web`, which keeps using the standard tier.
+- An interrupted run does not resume.
+- Only the Gemini model calls are affected. The A2A cleaner and the Decisions API call run as usual.
+
+If you serve the agent with `adk api_server` instead, send `"service_tier": "deferred"` (and `"streaming": false`) in the `/run` request body.
+
 ### Run the tests
 
 The unit tests mock all Google Cloud calls, so they don't need credentials or a project:
@@ -72,3 +89,7 @@ pytest
 ```
 
 The agent code lives in the [`janitor/`](janitor/) directory. Use [`reset-labels.sh`](reset-labels.sh) to reset resource labels between runs.
+
+## Not yet available
+
+- **Token budgets:** Agent Gateway [token management policies](https://docs.cloud.google.com/gemini-enterprise-agent-platform/govern/policies/token-management-overview) would let you cap the agent's token spend with hourly or daily budgets. Google lists them as "coming soon" (early access only), and they apply only to agents deployed on Cloud Run or GKE, not to `adk web`.

@@ -1,6 +1,14 @@
 import os
 
-GEMINI_MODEL = "gemini-2.5-flash"
+# Vertex AI retired gemini-2.5-flash on 2026-10-20. gemini-3.8-flash is served
+# from the `global` location (set GOOGLE_CLOUD_LOCATION=global); override with
+# e.g. GEMINI_MODEL=gemini-3.5-flash-lite for a cheaper model.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+# Run the Gemini agents on the deferred service tier (50% cheaper, queued, no
+# streaming). Meant for scheduled runs via `python -m janitor.run_scheduled`,
+# not for interactive `adk web` sessions.
+USE_DEFERRED_TIER = os.getenv("JANITOR_DEFERRED", "") == "1"
 
 # Where the label-management MCP server is reachable. Default assumes you're
 # running `gcloud run services proxy mcp-server --region=us-central1 --port=8081`
@@ -23,9 +31,6 @@ METRICS_LOOKBACK_SECONDS = int(os.getenv("METRICS_LOOKBACK_SECONDS", "600"))
 # GEMINI_API_KEY while the rest of the app stays on Vertex.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DECISION_MODEL = "gemini-decision-1"
-DECISIONS_API_URL = os.getenv(
-    "DECISIONS_API_URL", "https://generativelanguage.googleapis.com/v1beta/decisions"
-)
 # VMs whose calibrated "is idle" probability is at or above this are passed on
 # to the labeler.
 IDLE_PROBABILITY_THRESHOLD = float(os.getenv("IDLE_PROBABILITY_THRESHOLD", "0.7"))

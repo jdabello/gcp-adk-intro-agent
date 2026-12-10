@@ -3,10 +3,14 @@ import statistics
 
 from datetime import datetime, timedelta, timezone
 
-import httpx
+import functools
 
+from google import genai
 from google.cloud import compute_v1
 from google.cloud import monitoring_v3
+from google.genai import _interactions as genai_interactions
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 
 import janitor.settings as settings
 
@@ -157,23 +161,33 @@ def add_days_to_date(current_date: str, days: int) -> str:
     return new_date_obj.strftime("%Y-%m-%d")
 
 
-def _call_decisions_api(input_text: str, questions: dict) -> dict:
-    """POSTs one request to the Gemini Decisions API and returns its `answers` map."""
-    resp = httpx.post(
-        settings.DECISIONS_API_URL,
-        headers={"x-goog-api-key": settings.GEMINI_API_KEY},
-        json={
-            "model": settings.DECISION_MODEL,
-            "input": input_text,
-            "questions": questions,
-        },
-        timeout=60,
+@functools.cache
+def _decisions_client() -> genai.Client:
+    """Gemini Developer API client for the Decisions API.
+
+    `vertexai=False` keeps this client on AI Studio (API key) even though
+    `.env` sets GOOGLE_GENAI_USE_VERTEXAI=TRUE for the agents. The Decisions
+    endpoint lives under v1beta, while google-genai 3.x defaults to v1.
+    """
+    return genai.Client(
+        vertexai=False,
+        api_key=settings.GEMINI_API_KEY,
+        http_options=genai_types.HttpOptions(api_version="v1beta"),
     )
-    if resp.status_code != 200:
-        raise RuntimeError(
-            f"Gemini Decisions API returned HTTP {resp.status_code}: {resp.text[:500]}"
+
+
+def _call_decisions_api(input_text: str, questions: dict) -> dict:
+    """Sends one request to the Gemini Decisions API and returns its `answers` map as dicts."""
+    try:
+        result = _decisions_client().decisions.create(
+            model=settings.DECISION_MODEL,
+            input=input_text,
+            questions=questions,
+            api_version="v1beta",
         )
-    return resp.json()["answers"]
+    except (genai_errors.APIError, genai_interactions.APIError) as exc:
+        raise RuntimeError(f"Gemini Decisions API error: {exc}") from exc
+    return {key: answer.model_dump() for key, answer in (result.answers or {}).items()}
 
 
 def decide_idle_vms(vm_stats: list[dict]) -> list[dict]:

@@ -4,13 +4,27 @@ from google.adk.agents.remote_a2a_agent import (
     AGENT_CARD_WELL_KNOWN_PATH,
     RemoteA2aAgent,
 )
-from google.adk.tools.mcp_tool import MCPToolset, StreamableHTTPConnectionParams
+from google.adk.models.google_llm import Gemini
+from google.adk.tools.mcp_tool import McpToolset, StreamableHTTPConnectionParams
 
 import janitor.schemas as schemas
 import janitor.settings as settings
 import janitor.tools as tools
 
-label_mcp_toolset = MCPToolset(
+
+def build_model() -> str | Gemini:
+    """Returns the model for the Gemini agents.
+
+    The deferred service tier only applies to a `Gemini` model that uses the
+    Interactions API, so we switch to that form only when JANITOR_DEFERRED=1.
+    `adk web` keeps the plain model name and the standard tier.
+    """
+    if settings.USE_DEFERRED_TIER:
+        return Gemini(model=settings.GEMINI_MODEL, use_interactions_api=True)
+    return settings.GEMINI_MODEL
+
+
+label_mcp_toolset = McpToolset(
     connection_params=StreamableHTTPConnectionParams(
         url=settings.MCP_SERVER_URL,
     ),
@@ -19,7 +33,7 @@ label_mcp_toolset = MCPToolset(
 
 resource_scanner_agent = Agent(
     name="resource_scanner_agent",
-    model=settings.GEMINI_MODEL,
+    model=build_model(),
     instruction="""
     You are a Cloud Resource Scanner. You have exactly one job and you do it
     on every turn, regardless of what the user typed (even if they said "hi",
@@ -47,7 +61,7 @@ resource_scanner_agent = Agent(
 
 resource_monitor_agent = Agent(
     name="resource_monitor_agent",
-    model=settings.GEMINI_MODEL,
+    model=build_model(),
     instruction="""
     You are a Cloud Resource Monitor. You run on every turn, regardless of
     what the user typed — ignore the user message entirely.
@@ -91,7 +105,7 @@ resource_monitor_agent = Agent(
 
 resource_labeler_agent = Agent(
     name="resource_labeler_agent",
-    model=settings.GEMINI_MODEL,
+    model=build_model(),
     instruction="""
     You are a Cloud Resource Labeler. You run on every turn, regardless of
     what the user typed — ignore the user message entirely.
